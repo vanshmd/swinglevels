@@ -1,0 +1,421 @@
+#!/usr/bin/env python3
+"""
+delta_btc_swing_levels.py
+
+Fetch BTCUSD 5m candles from Delta Exchange India and plot Swing High / Swing Low
+levels similar to a TradingView swing-level indicator.
+
+API used (public, no auth):
+GET https://api.india.delta.exchange/v2/history/candles?resolution=5m&symbol=BTCUSD&start=...&end=...
+
+Docs: /v2/history/candles uses unix timestamps in seconds and has a max candles limit per response.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+from dataclasses import dataclass
+from typing import List, Optional, Tuple
+
+import pandas as pd
+import requests
+import plotly.graph_objects as go
+
+
+# -----------------------------
+# Configuration / Defaults
+# -----------------------------
+DEFAULT_BASE_URL = "https://api.india.delta.exchange"
+DEFAULT_SYMBOL = "BTCUSD"
+DEFAULT_RESOLUTION = "5m"
+
+# Default swing strengths (editable)
+DEFAULT_SWING_HIGH_STRENGTH = 10
+DEFAULT_SWING_LOW_STRENGTH = 10
+
+# Plot styling (feel free to tweak)
+HIGH_COLOR = "red"
+LOW_COLOR = "aqua"  # CSS color
+CURRENT_WIDTH = 3
+PAST_WIDTH = 2
+CURRENT_DASH = "solid"
+PAST_DASH = "dot"   # dotted look like TV
+
+
+# -----------------------------
+# Data structures
+# -----------------------------
+@dataclass
+class LevelSegment:
+    kind: str          # "high" or "low"
+    start_idx: int     # bar index start (0..n-1)
+    end_idx: int       # bar index end (0..n-1)
+    price: float       # horizontal level price
+    is_current: bool   # True => current level, False => past level
+
+
+# -----------------------------
+# Helpers
+# -----------------------------
+def resolution_to_seconds(resolution: str) -> int:
+    """
+    Convert Delta resolution string into seconds. Examples: 5m, 1h, 1d, 1w
+    """
+    resolution = resolution.strip().lower()
+    if resolution.endswith("m"):
+        return int(resolution[:-1]) * 60
+    if resolution.endswith("h"):
+        return int(resolution[:-1]) * 60 * 60
+    if resolution.endswith("d"):
+        return int(resolution[:-1]) * 24 * 60 * 60
+    if resolution.endswith("w"):
+        return int(resolution[:-1]) * 7 * 24 * 60 * 60
+    raise ValueError(f"Unsupported resolution: {resolution}")
+
+
+def parse_datetime_to_unix_seconds(dt_str: str) -> int:
+    """
+    Parse a date/time string into unix epoch seconds.
+    If the input is timezone-naive, it's treated as UTC.
+    Accepts formats like:
+      - '2026-02-01'
+      - '2026-02-01 09:15'
+      - '2026-02-01T09:15:00Z'
+    """
+    ts = pd.to_datetime(dt_str, utc=True)
+    return int(ts.timestamp())
+
+
+def fetch_delta_candles(
+    base_url: str,
+    symbol: str,
+    resolution: str,
+    start_ts: int,
+    end_ts: int,
+    max_candles_per_request: int = 1800,
+    pause_seconds: float = 0.15,
+    timeout: int = 20,
+) -> pd.DataFrame:
+    """
+    Fetch candles from Delta Exchange in chunks to avoid the per-response limit.
+
+    Returns a DataFrame indexed by UTC datetime with columns:
+    open, high, low, close, volume
+    """
+    if start_ts >= end_ts:
+        raise ValueError("start_ts must be < end_ts")
+
+    res_sec = resolution_to_seconds(resolution)
+    url = f"{base_url.rstrip('/')}/v2/history/candles"
+
+    session = requests.Session()
+    headers = {"Accept": "application/json"}
+
+    all_rows: List[dict] = []
+
+    # Chunk by time so each request is <= max_candles_per_request candles.
+    step_seconds = res_sec * max_candles_per_request
+    cursor = start_ts
+
+    while cursor < end_ts:
+        chunk_end = min(cursor + step_seconds, end_ts)
+
+        params = {
+            "resolution": resolution,
+            "symbol": symbol,
+            "start": cursor,
+            "end": chunk_end,
+        }
+
+        resp = session.get(url, params=params, headers=headers, timeout=timeout)
+        if resp.status_code != 200:
+            raise RuntimeError(f"HTTP {resp.status_code} from Delta candles API: {resp.text[:300]}")
+
+        data = resp.json()
+        if not data.get("success", False):
+            raise RuntimeError(f"Delta API returned success=false: {data}")
+
+        rows = data.get("result", []) or []
+        if not rows:
+            # No data in this chunk; move forward.
+            cursor = chunk_end + res_sec
+            time.sleep(pause_seconds)
+            continue
+
+        all_rows.extend(rows)
+
+        # Advance cursor based on the latest candle time we got to avoid duplicates
+        # even if the API returns unordered rows.
+        max_time = max(int(r["time"]) for r in rows if "time" in r)
+        next_cursor = max_time + res_sec
+
+        # Safety: ensure forward progress
+        if next_cursor <= cursor:
+            next_cursor = chunk_end + res_sec
+
+        cursor = next_cursor
+        time.sleep(pause_seconds)
+
+    if not all_rows:
+        raise RuntimeError("No candle data returned. Check symbol/resolution/time range.")
+
+    df = pd.DataFrame(all_rows)
+
+    # Normalize columns expected: time, open, high, low, close, volume
+    required = {"time", "open", "high", "low", "close", "volume"}
+    missing = required - set(df.columns)
+    if missing:
+        raise RuntimeError(f"Unexpected candle schema. Missing fields: {missing}. Columns={list(df.columns)}")
+
+    df["time"] = pd.to_datetime(df["time"].astype(int), unit="s", utc=True)
+    df = df.sort_values("time").drop_duplicates("time", keep="last").set_index("time")
+
+    # Ensure numeric
+    for c in ["open", "high", "low", "close", "volume"]:
+        df[c] = pd.to_numeric(df[c], errors="coerce")
+
+    df = df.dropna(subset=["open", "high", "low", "close"])
+    if df.empty:
+        raise RuntimeError("All candles became NaN after parsing; cannot plot.")
+
+    return df
+
+
+def detect_swing_levels(
+    df: pd.DataFrame,
+    swing_high_strength: int = 10,
+    swing_low_strength: int = 10,
+    remove_swept_levels: bool = False,
+) -> List[LevelSegment]:
+    """
+    Detect swing highs/lows using the same pivot rule as your Pine script:
+
+    Swing High at pivot p:
+        high[p] > high[p-i] and high[p] > high[p+i] for i=1..strength
+    Confirmed at bar t = p + strength
+
+    Same for Swing Low using strict < comparisons.
+
+    Also simulates "current" vs "past" level segments similarly:
+    - Only the latest confirmed swing high/low is "current"
+    - When a new one appears, the previous current becomes "past"
+    - If price breaks current (high > currentHigh / low < currentLow), it becomes past and current is cleared
+    - Optional: remove swept past levels
+    """
+    highs = df["high"].to_numpy()
+    lows = df["low"].to_numpy()
+    n = len(df)
+
+    past_high: List[LevelSegment] = []
+    past_low: List[LevelSegment] = []
+
+    current_high_price: Optional[float] = None
+    current_high_start: Optional[int] = None
+
+    current_low_price: Optional[float] = None
+    current_low_start: Optional[int] = None
+
+    for t in range(n):
+        # --- Confirm Swing High (pivot = t - strength) ---
+        if t >= 2 * swing_high_strength:
+            pivot = t - swing_high_strength
+            pivot_price = highs[pivot]
+
+            is_swing = True
+            for i in range(1, swing_high_strength + 1):
+                if not (pivot_price > highs[pivot - i] and pivot_price > highs[pivot + i]):
+                    is_swing = False
+                    break
+
+            if is_swing:
+                # Previous current becomes past (ended at confirmation bar t)
+                if current_high_price is not None and current_high_start is not None:
+                    past_high.append(LevelSegment("high", current_high_start, t, float(current_high_price), False))
+
+                # New current
+                current_high_price = float(pivot_price)
+                current_high_start = pivot
+
+        # --- Confirm Swing Low ---
+        if t >= 2 * swing_low_strength:
+            pivot = t - swing_low_strength
+            pivot_price = lows[pivot]
+
+            is_swing = True
+            for i in range(1, swing_low_strength + 1):
+                if not (pivot_price < lows[pivot - i] and pivot_price < lows[pivot + i]):
+                    is_swing = False
+                    break
+
+            if is_swing:
+                if current_low_price is not None and current_low_start is not None:
+                    past_low.append(LevelSegment("low", current_low_start, t, float(current_low_price), False))
+
+                current_low_price = float(pivot_price)
+                current_low_start = pivot
+
+        # --- Break conditions ---
+        if current_high_price is not None and highs[t] > current_high_price:
+            past_high.append(LevelSegment("high", int(current_high_start), t, float(current_high_price), False))
+            current_high_price = None
+            current_high_start = None
+
+        if current_low_price is not None and lows[t] < current_low_price:
+            past_low.append(LevelSegment("low", int(current_low_start), t, float(current_low_price), False))
+            current_low_price = None
+            current_low_start = None
+
+        # --- Remove swept past levels (optional) ---
+        if remove_swept_levels:
+            h = highs[t]
+            l = lows[t]
+            past_high = [seg for seg in past_high if h <= seg.price]
+            past_low = [seg for seg in past_low if l >= seg.price]
+
+    segments: List[LevelSegment] = []
+    segments.extend(past_high)
+    segments.extend(past_low)
+
+    # Add current segments extending to the last bar
+    last_idx = n - 1
+    if current_high_price is not None and current_high_start is not None:
+        segments.append(LevelSegment("high", int(current_high_start), last_idx, float(current_high_price), True))
+    if current_low_price is not None and current_low_start is not None:
+        segments.append(LevelSegment("low", int(current_low_start), last_idx, float(current_low_price), True))
+
+    return segments
+
+
+def plot_candles_with_levels(
+    df: pd.DataFrame,
+    segments: List[LevelSegment],
+    symbol: str,
+    resolution: str,
+    output_html: Optional[str] = None,
+) -> None:
+    """
+    Plot candles + horizontal line segments using Plotly.
+    """
+    fig = go.Figure(
+        data=[
+            go.Candlestick(
+                x=df.index,
+                open=df["open"],
+                high=df["high"],
+                low=df["low"],
+                close=df["close"],
+                name=f"{symbol} {resolution}",
+            )
+        ]
+    )
+
+    # Add swing level line segments as shapes
+    shapes = []
+    x_index = df.index.to_list()
+
+    for seg in segments:
+        # Guard against any weird indices
+        if seg.start_idx < 0 or seg.end_idx < 0 or seg.start_idx >= len(x_index) or seg.end_idx >= len(x_index):
+            continue
+        if seg.end_idx < seg.start_idx:
+            continue
+
+        color = HIGH_COLOR if seg.kind == "high" else LOW_COLOR
+        dash = CURRENT_DASH if seg.is_current else PAST_DASH
+        width = CURRENT_WIDTH if seg.is_current else PAST_WIDTH
+
+        shapes.append(
+            dict(
+                type="line",
+                xref="x",
+                yref="y",
+                x0=x_index[seg.start_idx],
+                x1=x_index[seg.end_idx],
+                y0=seg.price,
+                y1=seg.price,
+                line=dict(color=color, width=width, dash=dash),
+                layer="above",
+            )
+        )
+
+    fig.update_layout(
+        title=f"{symbol} — {resolution} — Swing High/Low Levels",
+        xaxis_title="Time (UTC)",
+        yaxis_title="Price",
+        xaxis_rangeslider_visible=False,
+        template="plotly_dark",
+        shapes=shapes,
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+    )
+
+    if output_html:
+        fig.write_html(output_html, include_plotlyjs="cdn")
+        print(f"Saved chart to: {output_html}")
+    else:
+        fig.show()
+
+
+# -----------------------------
+# Main / CLI
+# -----------------------------
+def main() -> int:
+    p = argparse.ArgumentParser(
+        description="Delta Exchange India BTCUSD 5m Swing High/Low plotter",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+
+    p.add_argument("--base-url", default=DEFAULT_BASE_URL, help="Delta REST base URL")
+    p.add_argument("--symbol", default=DEFAULT_SYMBOL, help="Product symbol (e.g., BTCUSD)")
+    p.add_argument("--resolution", default=DEFAULT_RESOLUTION, help="Candle resolution (e.g., 5m, 1h)")
+
+    p.add_argument("--start", required=False, help="Start datetime (e.g., '2026-02-01 00:00')")
+    p.add_argument("--end", required=False, help="End datetime (e.g., '2026-02-03 00:00')")
+
+    p.add_argument("--swing-high", type=int, default=DEFAULT_SWING_HIGH_STRENGTH, help="Swing high strength")
+    p.add_argument("--swing-low", type=int, default=DEFAULT_SWING_LOW_STRENGTH, help="Swing low strength")
+
+    p.add_argument("--remove-swept", action="store_true", help="Delete past levels that get swept")
+    p.add_argument("--output", default="btc_swing_levels.html", help="Output HTML file name")
+
+    args = p.parse_args()
+
+    # Default date range: last ~5 days (safe with candles API limits at 5m when chunking)
+    if args.end:
+        end_ts = parse_datetime_to_unix_seconds(args.end)
+    else:
+        end_ts = int(pd.Timestamp.utcnow().timestamp())
+
+    if args.start:
+        start_ts = parse_datetime_to_unix_seconds(args.start)
+    else:
+        start_ts = int((pd.Timestamp.utcnow() - pd.Timedelta(days=5)).timestamp())
+
+    print("Fetching candles...")
+    df = fetch_delta_candles(
+        base_url=args.base_url,
+        symbol=args.symbol,
+        resolution=args.resolution,
+        start_ts=start_ts,
+        end_ts=end_ts,
+    )
+    print(f"Fetched candles: {len(df)} rows from {df.index.min()} to {df.index.max()}")
+
+    print("Detecting swing levels...")
+    segments = detect_swing_levels(
+        df,
+        swing_high_strength=args.swing_high,
+        swing_low_strength=args.swing_low,
+        remove_swept_levels=args.remove_swept,
+    )
+    print(f"Generated level segments: {len(segments)}")
+
+    print("Plotting...")
+    plot_candles_with_levels(df, segments, symbol=args.symbol, resolution=args.resolution, output_html=args.output)
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
